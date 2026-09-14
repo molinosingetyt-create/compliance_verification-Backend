@@ -484,7 +484,88 @@ class ComplianceVerificationController:
             raise HTTPException(status_code=500, detail=str(e))
         finally:
             db.close()
-            
+
+    @staticmethod
+    def export_excel(
+        user: User,
+        permission_codes: set[str],
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ):
+        from io import BytesIO
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, Alignment, PatternFill
+        from openpyxl.utils import get_column_letter
+
+        rows = ComplianceVerificationController.get_all(
+            user, permission_codes, date_from=date_from, date_to=date_to
+        )
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Controles de peso neto"
+
+        headers = [
+            "Fecha",
+            "Producto",
+            "Marca",
+            "Gramaje",
+            "Máquina",
+            "Destino comercial",
+            "Muestreador",
+            "Analista",
+            "Lote",
+            "Tolerancia (g)",
+            "x̄ Pesos con empaque (g)",
+            "Desviación",
+            "# Unidades < Cont. Nominal",
+            "% Unidades < Cont. Nominal",
+            "x̄ Contenido neto (g)",
+            "# Unidades con error T1",
+            "# Unidades con error T2",
+            "Cumple",
+        ]
+        ws.append(headers)
+        header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill(start_color="2E7D32", end_color="2E7D32", fill_type="solid")
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        for r in rows:
+            ws.append([
+                r["created_at"],
+                r["product_name"],
+                r["brand_name"],
+                r["grammage_name"],
+                r["machine_name"],
+                (r["market_destination"] or "").capitalize(),
+                r["sampled"],
+                r["analyzed"],
+                r["lot_expires"],
+                r["tolerance"],
+                r["avg_gross_weight"],
+                r["standard_deviation"],
+                r["under_nominal_count"],
+                r["percentage_under_nominal"],
+                r["avg_net_weight"],
+                r["t1_errors_count"],
+                r["t2_errors_count"],
+                "CUMPLE" if r["status"] == 1 else "NO CUMPLE",
+            ])
+
+        widths = [18, 26, 16, 12, 10, 16, 22, 22, 22, 12, 20, 12, 22, 22, 18, 18, 18, 12]
+        for i, w in enumerate(widths, start=1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        ws.freeze_panes = "A2"
+
+        buffer = BytesIO()
+        wb.save(buffer)
+        buffer.seek(0)
+        return buffer
+
     @staticmethod
     def get_by_id(id, user: User, permission_codes: set[str]):
         db = SessionLocal()

@@ -1,6 +1,7 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, model_validator
 from app.controllers.compliance_verification_controller import (
     ComplianceVerificationController,
@@ -95,6 +96,25 @@ async def list_compliance_verifications(
     controller = ComplianceVerificationController()
     return controller.get_all(
         ctx["user"], ctx["codes"], date_from=date_from, date_to=date_to
+    )
+
+
+@router.get("/export-excel", tags=["compliance_verifications"])
+async def export_compliance_verifications_excel(
+    ctx=Depends(_require_compliance_read),
+    date_from: str | None = Query(None, alias="date_from"),
+    date_to: str | None = Query(None, alias="date_to"),
+):
+    """Genera un reporte general (Excel) de todos los controles de peso neto."""
+    controller = ComplianceVerificationController()
+    buffer = controller.export_excel(
+        ctx["user"], ctx["codes"], date_from=date_from, date_to=date_to
+    )
+    filename = "reporte-controles-peso-neto.xlsx"
+    return StreamingResponse(
+        buffer,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
