@@ -20,6 +20,7 @@ from app.routers import (
     units_packed_hour_router,
     lot_size_router,
     compliance_verification_router,
+    packaging_catalog_router,
 )
 from app.lib.config.database import engine
 from app.models import Base
@@ -33,6 +34,9 @@ from seeders.parameter_seeders import (
     seed_packaging_machines,
     seed_products,
     seed_units_packed_hour,
+    seed_packaging_suppliers,
+    seed_bag_designs,
+    seed_packaging_types,
 )
 
 # Configurar logging
@@ -50,6 +54,12 @@ def ensure_schema_columns():
         "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS sampled_by_user_id INTEGER",
         "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS packaging_area_id INTEGER",
+        "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS packaging_supplier_id INTEGER REFERENCES packaging_suppliers(id)",
+        "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS bag_design_id INTEGER REFERENCES bag_designs(id)",
+        "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS packaging_type_id INTEGER REFERENCES packaging_types(id)",
+        "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS manufacture_date DATE",
+        "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS reviewed_by_user_id INTEGER REFERENCES users(id)",
+        "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP",
     ]
     with engine.connect() as conn:
         for stmt in statements:
@@ -66,6 +76,9 @@ def run_all_seeders():
     run_seeder(db, "seed_packaging_machines", seed_packaging_machines)
     run_seeder(db, "seed_products", seed_products)
     run_seeder(db, "seed_units_packed_hour", seed_units_packed_hour)
+    run_seeder(db, "seed_packaging_suppliers", seed_packaging_suppliers)
+    run_seeder(db, "seed_bag_designs", seed_bag_designs)
+    run_seeder(db, "seed_packaging_types", seed_packaging_types)
     db.close()
 
 
@@ -93,6 +106,7 @@ app.include_router(packaging_machine_router.router, prefix="/v1/packaging_machin
 app.include_router(grammage_router.router, prefix="/v1/grammage")
 app.include_router(units_packed_hour_router.router, prefix="/v1/units_packed_hour")
 app.include_router(lot_size_router.router, prefix="/v1/lot_sizes")
+app.include_router(packaging_catalog_router.router, prefix="/v1/packaging_catalogs")
 app.include_router(auth_router.router, prefix="/v1/auth")
 app.include_router(admin_router.router, prefix="/v1/admin")
 app.include_router(

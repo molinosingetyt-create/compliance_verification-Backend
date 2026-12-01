@@ -1,10 +1,13 @@
 import json
 import os
+from app.models.parameters.bag_design import BagDesign
 from app.models.parameters.brand import Brand
 from app.models.parameters.grammage import Grammage
 from app.models.parameters.lot_size import LotSize
 from app.models.parameters.packaging_area import PackagingArea
 from app.models.parameters.packaging_machine import PackagingMachine
+from app.models.parameters.packaging_supplier import PackagingSupplier
+from app.models.parameters.packaging_type import PackagingType
 from app.models.parameters.product import Product
 from app.models.parameters.units_packed_hour import UnitsPackedHour
 
@@ -82,4 +85,25 @@ def seed_units_packed_hour(db):
         )
         if not exists:
             db.add(UnitsPackedHour(**data))
+    db.commit()
+
+
+def seed_packaging_suppliers(db):
+    for data in load_json("packaging_suppliers.json"):
+        if not db.query(PackagingSupplier).filter_by(name=data["name"]).first():
+            db.add(PackagingSupplier(**data))
+    db.commit()
+
+
+def seed_bag_designs(db):
+    for data in load_json("bag_designs.json"):
+        if not db.query(BagDesign).filter_by(name=data["name"]).first():
+            db.add(BagDesign(**data))
+    db.commit()
+
+
+def seed_packaging_types(db):
+    for data in load_json("packaging_types.json"):
+        if not db.query(PackagingType).filter_by(name=data["name"]).first():
+            db.add(PackagingType(**data))
     db.commit()

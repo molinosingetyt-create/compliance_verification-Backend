@@ -7,6 +7,9 @@ from app.models.parameters import (
     packaging_area,
     packaging_machine,
     units_packed_hour,
+    packaging_supplier,
+    bag_design,
+    packaging_type,
 )
 
 # Modelos operativos (asegura que se registren en metadata).

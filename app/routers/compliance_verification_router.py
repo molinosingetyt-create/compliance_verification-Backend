@@ -6,7 +6,10 @@ from pydantic import BaseModel, model_validator
 from app.controllers.compliance_verification_controller import (
     ComplianceVerificationController,
 )
-from app.forms.compliance_verification_form import CreateComplianceVerificationForm
+from app.forms.compliance_verification_form import (
+    CreateComplianceVerificationForm,
+    UpdateComplianceVerificationDataForm,
+)
 from app.lib.config.database import get_db
 from app.lib.security.deps import get_current_user, require_permission
 from app.lib.security.rbac import get_user_permission_codes
@@ -64,6 +67,7 @@ async def create_compliance_verification(
     - **analyzed** (str): Persona responsable del análisis.
     - **machine_id** (int | None): ID de la máquina utilizada.
     - **lot_expires** (str): Lote o fecha de vencimiento del producto.
+    - **manufacture_date** (date, YYYY-MM-DD): Fecha de fabricación del producto.
     - **items** (list): Lista de registros de muestreo.
 
     Items (CreateItemComplianceVerificationForm):
@@ -144,6 +148,41 @@ async def delete_compliance_verification(
     codes = get_user_permission_codes(db, user.id)
     controller = ComplianceVerificationController()
     return controller.soft_delete(id, user, codes)
+
+
+@router.put("/list/{id}", tags=["compliance_verifications"])
+async def update_compliance_verification_data(
+    id: int,
+    data: UpdateComplianceVerificationDataForm,
+    user=Depends(require_permission("sampling:edit-data")),
+    db=Depends(get_db),
+):
+    """
+    Edita los datos de la muestra: destino comercial, producto, marca, gramaje,
+    máquina, lote / vencimiento y fecha de fabricación (YYYY-MM-DD).
+
+    Recalcula errores T1/T2 y el veredicto CUMPLE / NO CUMPLE con el nuevo gramaje.
+    """
+    codes = get_user_permission_codes(db, user.id)
+    controller = ComplianceVerificationController()
+    return controller.update_data(id, data, user, codes)
+
+
+class ReviewRequest(BaseModel):
+    reviewed: bool
+
+
+@router.put("/list/{id}/review", tags=["compliance_verifications"])
+async def review_compliance_verification(
+    id: int,
+    data: ReviewRequest,
+    user=Depends(require_permission("sampling:review")),
+    db=Depends(get_db),
+):
+    """Marca (reviewed=true) o desmarca el muestreo como revisado; guarda usuario y fecha de revisión."""
+    codes = get_user_permission_codes(db, user.id)
+    controller = ComplianceVerificationController()
+    return controller.set_reviewed(id, data.reviewed, user, codes)
 
 
 @router.get(

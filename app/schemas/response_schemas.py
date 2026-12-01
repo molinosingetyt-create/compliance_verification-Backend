@@ -4,6 +4,7 @@ Esquemas de respuesta para documentación en Swagger/OpenAPI
 
 from pydantic import BaseModel, ConfigDict
 from typing import Dict, Optional, List, Any
+from datetime import date
 
 
 class ErrorResponse(BaseModel):
@@ -404,6 +405,7 @@ class ComplianceVerificationResponse(BaseModel):
     analyzed: str
     machine_id: Optional[int]
     lot_expires: str
+    manufacture_date: Optional[date] = None
     status: int
     # Importante: El nombre debe ser igual al backref en el modelo ItemComplianceVerification
     item_compliance_verifications: List[ItemComplianceVerificationResponse] = []

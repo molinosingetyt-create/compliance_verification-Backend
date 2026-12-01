@@ -1,5 +1,5 @@
 import statistics
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from fastapi import HTTPException
@@ -10,6 +10,8 @@ from app.models.parameters.units_packed_hour import UnitsPackedHour
 from app.models.parameters.grammage import Grammage
 from app.models.parameters.lot_size import LotSize
 from app.models.parameters.packaging_machine import PackagingMachine
+from app.models.parameters.product import Product
+from app.models.parameters.brand import Brand
 from app.lib.config.database import SessionLocal
 from app.lib.timezone import now_bogota
 from app.lib.security.sampling_scope import (
@@ -130,6 +132,7 @@ class ComplianceVerificationController:
                 "market_destination",
                 "analyzed",
                 "lot_expires",
+                "manufacture_date",
             ]
             for field in required_fields:
                 if not hasattr(data, field):
@@ -268,7 +271,11 @@ class ComplianceVerificationController:
                     analyzed=data.analyzed,
                     machine_id=data.machine_id,
                     lot_expires=data.lot_expires,
+                    manufacture_date=data.manufacture_date,
                     sampled_by_user_id=sampled_by_user_id,
+                    packaging_supplier_id=data.packaging_supplier_id,
+                    bag_design_id=data.bag_design_id,
+                    packaging_type_id=data.packaging_type_id,
                     status=final_status,
                 )
 
@@ -372,6 +379,10 @@ class ComplianceVerificationController:
                     ),
                     joinedload(ComplianceVerification.grammage),
                     joinedload(ComplianceVerification.brand),
+                    joinedload(ComplianceVerification.packaging_supplier),
+                    joinedload(ComplianceVerification.bag_design),
+                    joinedload(ComplianceVerification.packaging_type),
+                    joinedload(ComplianceVerification.reviewed_by),
                     joinedload(ComplianceVerification.item_compliance_verifications)
                 )
                 .order_by(ComplianceVerification.id.desc())
@@ -459,6 +470,16 @@ class ComplianceVerificationController:
                     "machine_name": v.machine.name if v.machine else None,
                     "grammage_name": v.grammage.name if v.grammage else None,
                     "brand_name": v.brand.name if v.brand else None,
+                    "packaging_supplier_id": v.packaging_supplier_id,
+                    "bag_design_id": v.bag_design_id,
+                    "packaging_type_id": v.packaging_type_id,
+                    "packaging_supplier_name": (
+                        v.packaging_supplier.name if v.packaging_supplier else None
+                    ),
+                    "bag_design_name": v.bag_design.name if v.bag_design else None,
+                    "packaging_type_name": (
+                        v.packaging_type.name if v.packaging_type else None
+                    ),
                     "tolerance": float(v.grammage.tolerance) if v.grammage and v.grammage.tolerance else 0,
                     
                     # --- Métricas Calculadas ---
@@ -474,6 +495,10 @@ class ComplianceVerificationController:
                     
                     "analyzed": v.analyzed,
                     "lot_expires": v.lot_expires,
+                    "manufacture_date": v.manufacture_date.isoformat() if v.manufacture_date else None,
+                    "reviewed": v.reviewed_at is not None,
+                    "reviewed_at": v.reviewed_at.isoformat() if v.reviewed_at else None,
+                    "reviewed_by_name": ComplianceVerificationController._user_display_name(v.reviewed_by),
                     "status": v.status, # Status final de la verificación (Cumple/No cumple)
                 })
 
@@ -515,6 +540,7 @@ class ComplianceVerificationController:
             "Muestreador",
             "Analista",
             "Lote",
+            "Fecha de fabricación",
             "Tolerancia (g)",
             "x̄ Pesos con empaque (g)",
             "Desviación",
@@ -545,6 +571,7 @@ class ComplianceVerificationController:
                 r["sampled"],
                 r["analyzed"],
                 r["lot_expires"],
+                date.fromisoformat(r["manufacture_date"]) if r["manufacture_date"] else None,
                 r["tolerance"],
                 r["avg_gross_weight"],
                 r["standard_deviation"],
@@ -556,9 +583,12 @@ class ComplianceVerificationController:
                 "CUMPLE" if r["status"] == 1 else "NO CUMPLE",
             ])
 
-        widths = [18, 26, 16, 12, 10, 16, 22, 22, 22, 12, 20, 12, 22, 22, 18, 18, 18, 12]
+        widths = [18, 26, 16, 12, 10, 16, 22, 22, 22, 16, 12, 20, 12, 22, 22, 18, 18, 18, 12]
         for i, w in enumerate(widths, start=1):
             ws.column_dimensions[get_column_letter(i)].width = w
+        for row in ws.iter_rows(min_row=2, min_col=10, max_col=10):
+            for cell in row:
+                cell.number_format = "DD/MM/YYYY"
         ws.freeze_panes = "A2"
 
         buffer = BytesIO()
@@ -581,6 +611,9 @@ class ComplianceVerificationController:
                     joinedload(ComplianceVerification.brand),
                     joinedload(ComplianceVerification.grammage),
                     joinedload(ComplianceVerification.machine),
+                    joinedload(ComplianceVerification.packaging_supplier),
+                    joinedload(ComplianceVerification.bag_design),
+                    joinedload(ComplianceVerification.packaging_type),
                 )
                 .filter(ComplianceVerification.id == id)
                 .first()
@@ -852,6 +885,129 @@ class ComplianceVerificationController:
                 "metrics": metrics,
                 "item": item.toDict(),
                 "verification": verification.toDict(),
+            }
+
+    @staticmethod
+    def update_data(verification_id: int, data, user: User, permission_codes: set[str]):
+        """
+        Edita los datos de la muestra (destino, producto, marca, gramaje, máquina,
+        lote y fecha de fabricación) y recalcula T1/T2 y el veredicto, ya que
+        el gramaje (nominal/tolerancia) y la máquina (tamaño de lote) los afectan.
+        """
+        market_destination = (data.market_destination or "").strip().lower()
+        if market_destination not in ALLOWED_MARKET_DESTINATIONS:
+            raise HTTPException(
+                status_code=400,
+                detail="Destino comercial inválido. Use nacional o exportacion.",
+            )
+        lot_expires = (data.lot_expires or "").strip()
+        if not lot_expires:
+            raise HTTPException(status_code=400, detail="El lote / vencimiento es obligatorio")
+        if data.manufacture_date > now_bogota().date():
+            raise HTTPException(
+                status_code=400, detail="La fecha de fabricación no puede ser futura"
+            )
+
+        with SessionLocal() as db:
+            verification = (
+                ComplianceVerificationController._active_only(
+                    db.query(ComplianceVerification)
+                )
+                .options(joinedload(ComplianceVerification.item_compliance_verifications))
+                .filter(ComplianceVerification.id == verification_id)
+                .first()
+            )
+            assert_verification_access(verification, user, permission_codes)
+
+            for model, pk, label in (
+                (Product, data.product_id, "Producto"),
+                (Brand, data.brand_id, "Marca"),
+                (PackagingMachine, data.machine_id, "Máquina"),
+            ):
+                if db.get(model, pk) is None:
+                    raise HTTPException(status_code=404, detail=f"{label} no encontrado(a)")
+
+            grammage_obj = db.get(Grammage, data.grammage_id)
+            if not grammage_obj:
+                raise HTTPException(status_code=404, detail="Gramaje no encontrado")
+
+            units_hour = (
+                db.query(UnitsPackedHour)
+                .filter(
+                    UnitsPackedHour.packaging_machine_id == data.machine_id,
+                    UnitsPackedHour.grammage_id == data.grammage_id,
+                    UnitsPackedHour.status == 1,
+                )
+                .first()
+            )
+            if not units_hour:
+                raise HTTPException(
+                    status_code=404,
+                    detail="No existe configuración de unidades/hora para esa máquina y gramaje",
+                )
+
+            nominal_value = float("".join(filter(str.isdigit, grammage_obj.name)) or 0)
+            try:
+                tolerance = float(grammage_obj.tolerance)
+            except Exception:
+                tolerance = 0.0
+
+            verification.market_destination = market_destination
+            verification.product_id = data.product_id
+            verification.brand_id = data.brand_id
+            verification.grammage_id = data.grammage_id
+            verification.machine_id = data.machine_id
+            verification.lot_expires = lot_expires
+            verification.manufacture_date = data.manufacture_date
+
+            for item in verification.item_compliance_verifications or []:
+                item.nominal_quantity = nominal_value
+
+            metrics = ComplianceVerificationController._recompute_verification_status(
+                verification, nominal_value, tolerance
+            )
+            db.commit()
+
+            verdict = "CUMPLE" if metrics["verification_status"] == 1 else "NO CUMPLE"
+            return {
+                "detail": f"Datos de la muestra actualizados. Veredicto del muestreo: {verdict}.",
+                "metrics": metrics,
+            }
+
+    @staticmethod
+    def _user_display_name(u: User | None) -> str | None:
+        if u is None:
+            return None
+        return (u.full_name or "").strip() or u.username
+
+    @staticmethod
+    def set_reviewed(verification_id: int, reviewed: bool, user: User, permission_codes: set[str]):
+        """Marca/desmarca el muestreo como revisado, registrando usuario y fecha."""
+        with SessionLocal() as db:
+            verification = (
+                ComplianceVerificationController._active_only(
+                    db.query(ComplianceVerification)
+                )
+                .filter(ComplianceVerification.id == verification_id)
+                .first()
+            )
+            assert_verification_access(verification, user, permission_codes)
+
+            if reviewed:
+                verification.reviewed_by_user_id = user.id
+                verification.reviewed_at = now_bogota()
+            else:
+                verification.reviewed_by_user_id = None
+                verification.reviewed_at = None
+            db.commit()
+
+            return {
+                "detail": "Muestreo marcado como revisado." if reviewed else "Revisión retirada.",
+                "reviewed": reviewed,
+                "reviewed_at": verification.reviewed_at.isoformat() if verification.reviewed_at else None,
+                "reviewed_by_name": (
+                    ComplianceVerificationController._user_display_name(user) if reviewed else None
+                ),
             }
 
     @staticmethod
