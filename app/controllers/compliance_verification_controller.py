@@ -1,4 +1,3 @@
-import statistics
 from datetime import date, datetime
 from typing import Optional
 
@@ -16,9 +15,10 @@ from app.lib.config.database import SessionLocal
 from app.lib.timezone import now_bogota
 from app.lib.security.sampling_scope import (
     assert_verification_access,
-    filter_verifications_owned,
+    owned_verifications_clause,
 )
 from app.models.user import User
+from sqlalchemy import Float, case, cast, func
 from sqlalchemy.orm import joinedload
 from fastapi.encoders import jsonable_encoder
 import logging
@@ -361,151 +361,250 @@ class ComplianceVerificationController:
                 continue
         return None
 
+    # ------------------------------------------------------------------
+    # Listado optimizado
+    # ------------------------------------------------------------------
+    # Las métricas por verificación (promedios, desviación, T1/T2, bajo
+    # nominal) se calculan en PostgreSQL con un GROUP BY sobre los ítems,
+    # en lugar de traer ~98 ítems por verificación al proceso Python.
+
+    _NUMERIC_RE = r"^\s*-?[0-9]+(\.[0-9]+)?\s*$"
+
+    @staticmethod
+    def _num(col):
+        """Convierte una columna texto a float sólo si es numérica (si no → NULL)."""
+        return case(
+            (col.op("~")(ComplianceVerificationController._NUMERIC_RE), cast(func.trim(col), Float)),
+            else_=None,
+        )
+
+    @staticmethod
+    def _build_list_query(
+        db,
+        user: User,
+        permission_codes: set[str],
+        date_from: str | None = None,
+        date_to: str | None = None,
+        product_id: int | None = None,
+        brand_id: int | None = None,
+        grammage_id: int | None = None,
+        status: int | None = None,
+        lot: str | None = None,
+        sampled: str | None = None,
+    ):
+        query = db.query(ComplianceVerification)
+        query = ComplianceVerificationController._active_only(query)
+        query = ComplianceVerificationController._apply_created_at_range(
+            query, date_from, date_to
+        )
+        owned = owned_verifications_clause(user, permission_codes)
+        if owned is not None:
+            query = query.filter(owned)
+        if product_id is not None:
+            query = query.filter(ComplianceVerification.product_id == product_id)
+        if brand_id is not None:
+            query = query.filter(ComplianceVerification.brand_id == brand_id)
+        if grammage_id is not None:
+            query = query.filter(ComplianceVerification.grammage_id == grammage_id)
+        if status is not None:
+            query = query.filter(ComplianceVerification.status == status)
+        if lot and lot.strip():
+            query = query.filter(
+                func.lower(ComplianceVerification.lot_expires).contains(
+                    lot.strip().lower(), autoescape=True
+                )
+            )
+        if sampled and sampled.strip():
+            query = query.filter(
+                func.lower(ComplianceVerification.sampled).contains(
+                    sampled.strip().lower(), autoescape=True
+                )
+            )
+        return query
+
+    @staticmethod
+    def _item_metrics(db, verification_ids: list[int]) -> dict[int, dict]:
+        if not verification_ids:
+            return {}
+        I = ItemComplianceVerification
+        num = ComplianceVerificationController._num
+        net = num(I.actual_quantity)
+        gross = num(I.sample_weight_agm)
+        nominal = func.coalesce(
+            cast(func.nullif(func.regexp_replace(Grammage.name, "[^0-9]", "", "g"), ""), Float),
+            0.0,
+        )
+        rows = (
+            db.query(
+                I.compliance_verification_id.label("vid"),
+                func.count(net).label("n_net"),
+                func.avg(net).label("avg_net"),
+                func.avg(gross).label("avg_gross"),
+                func.stddev_samp(net).label("std_net"),
+                func.sum(case((I.status.in_((2, 3)), 1), else_=0)).label("t1"),
+                func.sum(case((I.status == 3, 1), else_=0)).label("t2"),
+                func.sum(case((net < nominal, 1), else_=0)).label("under"),
+            )
+            .join(ComplianceVerification, ComplianceVerification.id == I.compliance_verification_id)
+            .outerjoin(Grammage, Grammage.id == ComplianceVerification.grammage_id)
+            .filter(I.compliance_verification_id.in_(verification_ids))
+            .group_by(I.compliance_verification_id)
+            .all()
+        )
+        result = {}
+        for r in rows:
+            n = int(r.n_net or 0)
+            under = int(r.under or 0)
+            result[r.vid] = {
+                "avg_net_weight": round(float(r.avg_net or 0), 2),
+                "avg_gross_weight": round(float(r.avg_gross or 0), 2),
+                "t1_errors_count": int(r.t1 or 0),
+                "t2_errors_count": int(r.t2 or 0),
+                "under_nominal_count": under,
+                "percentage_under_nominal": round(under / n * 100, 2) if n > 0 else 0,
+                "standard_deviation": round(float(r.std_net or 0), 4) if n > 1 else 0,
+            }
+        return result
+
+    @staticmethod
+    def _row_dict(v: ComplianceVerification, m: dict | None) -> dict:
+        m = m or {}
+        nominal_value = 0
+        if v.grammage:
+            digits = "".join(filter(str.isdigit, v.grammage.name or ""))
+            nominal_value = float(digits) if digits else 0
+        return {
+            "id": v.id,
+            "created_at": v.created_at.strftime("%Y-%m-%d %H:%M:%S") if v.created_at else None,
+            "sampled": v.sampled,
+            "market_destination": v.market_destination,
+            "product_id": v.product_id,
+            "machine_id": v.machine_id,
+            "brand_id": v.brand_id,
+            "grammage_id": v.grammage_id,
+            "packaging_area_id": v.machine.packaging_area_id if v.machine else None,
+            "packaging_area_name": (
+                v.machine.packaging_area.name
+                if v.machine and v.machine.packaging_area
+                else None
+            ),
+            "product_name": v.product.name if v.product else None,
+            "machine_name": v.machine.name if v.machine else None,
+            "grammage_name": v.grammage.name if v.grammage else None,
+            "brand_name": v.brand.name if v.brand else None,
+            "packaging_supplier_id": v.packaging_supplier_id,
+            "bag_design_id": v.bag_design_id,
+            "packaging_type_id": v.packaging_type_id,
+            "packaging_supplier_name": v.packaging_supplier.name if v.packaging_supplier else None,
+            "bag_design_name": v.bag_design.name if v.bag_design else None,
+            "packaging_type_name": v.packaging_type.name if v.packaging_type else None,
+            "tolerance": float(v.grammage.tolerance) if v.grammage and v.grammage.tolerance else 0,
+            "nominal_value": nominal_value,
+            "avg_net_weight": m.get("avg_net_weight", 0),
+            "avg_gross_weight": m.get("avg_gross_weight", 0),
+            "t1_errors_count": m.get("t1_errors_count", 0),
+            "t2_errors_count": m.get("t2_errors_count", 0),
+            "under_nominal_count": m.get("under_nominal_count", 0),
+            "percentage_under_nominal": m.get("percentage_under_nominal", 0),
+            "standard_deviation": m.get("standard_deviation", 0),
+            "analyzed": v.analyzed,
+            "lot_expires": v.lot_expires,
+            "manufacture_date": v.manufacture_date.isoformat() if v.manufacture_date else None,
+            "reviewed": v.reviewed_at is not None,
+            "reviewed_at": v.reviewed_at.isoformat() if v.reviewed_at else None,
+            "reviewed_by_name": ComplianceVerificationController._user_display_name(v.reviewed_by),
+            "status": v.status,
+        }
+
+    @staticmethod
+    def _rows_for(db, verifications: list[ComplianceVerification]) -> list[dict]:
+        metrics = ComplianceVerificationController._item_metrics(
+            db, [v.id for v in verifications]
+        )
+        return [
+            ComplianceVerificationController._row_dict(v, metrics.get(v.id))
+            for v in verifications
+        ]
+
+    @staticmethod
+    def _with_relations(query):
+        # Sólo relaciones muchos-a-uno: un JOIN por tabla, sin multiplicar filas.
+        return query.options(
+            joinedload(ComplianceVerification.product),
+            joinedload(ComplianceVerification.machine).joinedload(
+                PackagingMachine.packaging_area
+            ),
+            joinedload(ComplianceVerification.grammage),
+            joinedload(ComplianceVerification.brand),
+            joinedload(ComplianceVerification.packaging_supplier),
+            joinedload(ComplianceVerification.bag_design),
+            joinedload(ComplianceVerification.packaging_type),
+            joinedload(ComplianceVerification.reviewed_by),
+        )
+
     @staticmethod
     def get_all(
         user: User,
         permission_codes: set[str],
         date_from: str | None = None,
         date_to: str | None = None,
+        **filters,
     ):
+        """Todas las filas (dashboard / Excel), con métricas calculadas en SQL."""
         db = SessionLocal()
         try:
-            query = (
-                db.query(ComplianceVerification)
-                .options(
-                    joinedload(ComplianceVerification.product),
-                    joinedload(ComplianceVerification.machine).joinedload(
-                        PackagingMachine.packaging_area
-                    ),
-                    joinedload(ComplianceVerification.grammage),
-                    joinedload(ComplianceVerification.brand),
-                    joinedload(ComplianceVerification.packaging_supplier),
-                    joinedload(ComplianceVerification.bag_design),
-                    joinedload(ComplianceVerification.packaging_type),
-                    joinedload(ComplianceVerification.reviewed_by),
-                    joinedload(ComplianceVerification.item_compliance_verifications)
-                )
+            query = ComplianceVerificationController._build_list_query(
+                db, user, permission_codes, date_from, date_to, **filters
+            )
+            verifications = (
+                ComplianceVerificationController._with_relations(query)
                 .order_by(ComplianceVerification.id.desc())
+                .all()
             )
-            query = ComplianceVerificationController._active_only(query)
-            query = ComplianceVerificationController._apply_created_at_range(
-                query, date_from, date_to
-            )
-            verifications = query.all()
-            verifications = filter_verifications_owned(verifications, user, permission_codes)
-
-            result = []
-
-            for v in verifications:
-                items = v.item_compliance_verifications
-                net_weights = []   # actual_quantity (Contenido neto real)
-                gross_weights = []  # sample_weight_agm (Contenido bruto: neto + bolsa)
-                
-                # Contadores de errores según status del item
-                t1_errors_count = 0
-                t2_errors_count = 0
-                under_nominal_count = 0 # Unidades debajo del peso neto nominal
-
-                # Extraer valor nominal del gramaje
-                nominal_value = 0
-                if v.grammage:
-                    digits = "".join(filter(str.isdigit, v.grammage.name))
-                    nominal_value = float(digits) if digits else 0
-
-                for item in items:
-                    try:
-                        # Procesar Pesos
-                        val_net = float(item.actual_quantity) if item.actual_quantity is not None else None
-                        val_gross = float(item.sample_weight_agm) if item.sample_weight_agm is not None else None
-
-                        if val_net is not None:
-                            net_weights.append(val_net)
-                            # Unidades debajo del peso neto nominal
-                            if val_net < nominal_value:
-                                under_nominal_count += 1
-                        
-                        if val_gross is not None:
-                            gross_weights.append(val_gross)
-
-                        # Conteo de errores por ESTADO del item
-                        # 1 = OK, 2 = Error T1, 3 = Error T2
-                        if item.status == 2:
-                            t1_errors_count += 1
-                        elif item.status == 3:
-                            t1_errors_count += 1
-                            t2_errors_count += 1
-
-                    except (ValueError, TypeError):
-                        continue
-
-                # Cálculos Estadísticos
-                n = len(net_weights)
-                avg_net_weight = sum(net_weights) / n if n > 0 else 0
-                avg_gross_weight = sum(gross_weights) / len(gross_weights) if len(gross_weights) > 0 else 0
-                
-                # Desviación estándar (Neto)
-                std_dev = statistics.stdev(net_weights) if n > 1 else 0
-
-                # Porcentaje de unidades bajo el peso neto
-                percentage_under_nominal = (under_nominal_count / n * 100) if n > 0 else 0
-
-                result.append({
-                    "id": v.id,
-                    "created_at": v.created_at.strftime("%Y-%m-%d %H:%M:%S"),
-                    "sampled": v.sampled,
-                    "market_destination": v.market_destination,
-                    "product_id": v.product_id,
-                    "machine_id": v.machine_id,
-                    "brand_id": v.brand_id,
-                    "grammage_id": v.grammage_id,
-                    "packaging_area_id": (
-                        v.machine.packaging_area_id if v.machine else None
-                    ),
-                    "packaging_area_name": (
-                        v.machine.packaging_area.name
-                        if v.machine and v.machine.packaging_area
-                        else None
-                    ),
-                    "product_name": v.product.name if v.product else None,
-                    "machine_name": v.machine.name if v.machine else None,
-                    "grammage_name": v.grammage.name if v.grammage else None,
-                    "brand_name": v.brand.name if v.brand else None,
-                    "packaging_supplier_id": v.packaging_supplier_id,
-                    "bag_design_id": v.bag_design_id,
-                    "packaging_type_id": v.packaging_type_id,
-                    "packaging_supplier_name": (
-                        v.packaging_supplier.name if v.packaging_supplier else None
-                    ),
-                    "bag_design_name": v.bag_design.name if v.bag_design else None,
-                    "packaging_type_name": (
-                        v.packaging_type.name if v.packaging_type else None
-                    ),
-                    "tolerance": float(v.grammage.tolerance) if v.grammage and v.grammage.tolerance else 0,
-                    
-                    # --- Métricas Calculadas ---
-                    "nominal_value": nominal_value,
-                    "avg_net_weight": round(avg_net_weight, 2),      # Promedio contenido real
-                    "avg_gross_weight": round(avg_gross_weight, 2),  # Promedio con empaque
-                    "t1_errors_count": t1_errors_count,              # Basado en status 2
-                    "t2_errors_count": t2_errors_count,              # Basado en status 3
-                    "under_nominal_count": under_nominal_count,      # Unidades < peso neto
-                    "percentage_under_nominal": round(percentage_under_nominal, 2),
-                    "standard_deviation": round(std_dev, 4),
-                    # --------------------------
-                    
-                    "analyzed": v.analyzed,
-                    "lot_expires": v.lot_expires,
-                    "manufacture_date": v.manufacture_date.isoformat() if v.manufacture_date else None,
-                    "reviewed": v.reviewed_at is not None,
-                    "reviewed_at": v.reviewed_at.isoformat() if v.reviewed_at else None,
-                    "reviewed_by_name": ComplianceVerificationController._user_display_name(v.reviewed_by),
-                    "status": v.status, # Status final de la verificación (Cumple/No cumple)
-                })
-
-            return result
-
+            return ComplianceVerificationController._rows_for(db, verifications)
+        except HTTPException:
+            raise
         except Exception as e:
-            logging.exception("Error al listar verificaciones con métricas corregidas")
+            logging.exception("Error al listar verificaciones")
+            raise HTTPException(status_code=500, detail=str(e))
+        finally:
+            db.close()
+
+    @staticmethod
+    def get_page(
+        user: User,
+        permission_codes: set[str],
+        page: int = 1,
+        page_size: int = 20,
+        **filters,
+    ):
+        """Página de verificaciones (más recientes primero) con filtros aplicados en SQL."""
+        page = max(1, int(page))
+        page_size = min(max(1, int(page_size)), 100)
+        db = SessionLocal()
+        try:
+            query = ComplianceVerificationController._build_list_query(
+                db, user, permission_codes, **filters
+            )
+            total = query.order_by(None).count()
+            verifications = (
+                ComplianceVerificationController._with_relations(query)
+                .order_by(ComplianceVerification.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+                .all()
+            )
+            return {
+                "items": ComplianceVerificationController._rows_for(db, verifications),
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "pages": (total + page_size - 1) // page_size,
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            logging.exception("Error al paginar verificaciones")
             raise HTTPException(status_code=500, detail=str(e))
         finally:
             db.close()

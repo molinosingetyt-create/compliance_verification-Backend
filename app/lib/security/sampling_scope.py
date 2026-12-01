@@ -1,6 +1,7 @@
 from typing import Iterable, Set
 
 from fastapi import HTTPException
+from sqlalchemy import and_, func, or_
 
 from app.models.compliance_verification import ComplianceVerification
 from app.models.user import User
@@ -42,6 +43,28 @@ def filter_verifications_owned(
     if user_views_all_sampling(codes):
         return list(verifications)
     return [v for v in verifications if verification_owned_by_user(v, user)]
+
+
+def owned_verifications_clause(user: User, codes: Set[str]):
+    """
+    Equivalente SQL de `verification_owned_by_user` para filtrar en la consulta.
+    Devuelve None si el usuario puede ver todos los muestreos.
+    """
+    if user_views_all_sampling(codes):
+        return None
+    identities = {
+        (user.full_name or "").strip().lower(),
+        (user.username or "").strip().lower(),
+    }
+    identities.discard("")
+    by_id = ComplianceVerification.sampled_by_user_id == user.id
+    if not identities:
+        return by_id
+    by_name = and_(
+        ComplianceVerification.sampled_by_user_id.is_(None),
+        func.lower(func.trim(ComplianceVerification.sampled)).in_(identities),
+    )
+    return or_(by_id, by_name)
 
 
 def assert_verification_access(

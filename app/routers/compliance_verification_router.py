@@ -103,6 +103,42 @@ async def list_compliance_verifications(
     )
 
 
+@router.get("/list-page", tags=["compliance_verifications"])
+async def list_compliance_verifications_page(
+    ctx=Depends(_require_compliance_read),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    product_id: int | None = Query(None),
+    brand_id: int | None = Query(None),
+    grammage_id: int | None = Query(None),
+    status: int | None = Query(None),
+    lot: str | None = Query(None),
+    sampled: str | None = Query(None),
+):
+    """
+    Listado paginado (más recientes primero) con filtros aplicados en base de datos.
+
+    Respuesta: `{ items, total, page, page_size, pages }`.
+    """
+    controller = ComplianceVerificationController()
+    return controller.get_page(
+        ctx["user"],
+        ctx["codes"],
+        page=page,
+        page_size=page_size,
+        date_from=date_from,
+        date_to=date_to,
+        product_id=product_id,
+        brand_id=brand_id,
+        grammage_id=grammage_id,
+        status=status,
+        lot=lot,
+        sampled=sampled,
+    )
+
+
 @router.get("/export-excel", tags=["compliance_verifications"])
 async def export_compliance_verifications_excel(
     ctx=Depends(_require_compliance_read),

@@ -60,6 +60,10 @@ def ensure_schema_columns():
         "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS manufacture_date DATE",
         "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS reviewed_by_user_id INTEGER REFERENCES users(id)",
         "ALTER TABLE compliance_verifications ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP",
+        # Índices para el listado/dashboard (agregados por verificación y filtros)
+        "CREATE INDEX IF NOT EXISTS ix_item_cv_verification_id ON item_compliance_verifications (compliance_verification_id)",
+        "CREATE INDEX IF NOT EXISTS ix_cv_created_at ON compliance_verifications (created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_cv_sampled_by_user_id ON compliance_verifications (sampled_by_user_id)",
     ]
     with engine.connect() as conn:
         for stmt in statements:
