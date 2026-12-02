@@ -990,8 +990,8 @@ class ComplianceVerificationController:
     def update_data(verification_id: int, data, user: User, permission_codes: set[str]):
         """
         Edita los datos de la muestra (destino, producto, marca, gramaje, máquina,
-        lote y fecha de fabricación) y recalcula T1/T2 y el veredicto, ya que
-        el gramaje (nominal/tolerancia) y la máquina (tamaño de lote) los afectan.
+        lote y fecha de fabricación) y recalcula T1/T2 y el veredicto con el
+        nominal/tolerancia del gramaje. El tamaño de muestra no se recalcula.
         """
         market_destination = (data.market_destination or "").strip().lower()
         if market_destination not in ALLOWED_MARKET_DESTINATIONS:
@@ -1030,21 +1030,8 @@ class ComplianceVerificationController:
             if not grammage_obj:
                 raise HTTPException(status_code=404, detail="Gramaje no encontrado")
 
-            units_hour = (
-                db.query(UnitsPackedHour)
-                .filter(
-                    UnitsPackedHour.packaging_machine_id == data.machine_id,
-                    UnitsPackedHour.grammage_id == data.grammage_id,
-                    UnitsPackedHour.status == 1,
-                )
-                .first()
-            )
-            if not units_hour:
-                raise HTTPException(
-                    status_code=404,
-                    detail="No existe configuración de unidades/hora para esa máquina y gramaje",
-                )
-
+            # No se exige configuración de unidades/hora: la muestra ya fue tomada,
+            # el tamaño de muestra no se recalcula al editar y solo se usa al crear.
             nominal_value = float("".join(filter(str.isdigit, grammage_obj.name)) or 0)
             try:
                 tolerance = float(grammage_obj.tolerance)

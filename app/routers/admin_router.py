@@ -97,7 +97,7 @@ class CreateUserBody(BaseModel):
     role_id: int
     is_active: bool = True
     full_name: Optional[str] = None
-    packaging_area_id: int
+    packaging_area_id: Optional[int] = None
 
 
 class UpdateUserBody(BaseModel):
@@ -141,6 +141,9 @@ async def admin_update_user(user_id: int, body: UpdateUserBody):
         body.is_active,
         body.full_name,
         body.packaging_area_id,
+        clear_packaging_area=(
+            "packaging_area_id" in body.model_fields_set and body.packaging_area_id is None
+        ),
     )
 
 

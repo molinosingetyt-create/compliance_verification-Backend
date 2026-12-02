@@ -226,8 +226,6 @@ class AdminController:
             role = db.query(Role).filter(Role.id == role_id).first()
             if not role:
                 raise HTTPException(status_code=404, detail="Perfil no encontrado")
-            if packaging_area_id is None:
-                raise HTTPException(status_code=400, detail="El área de empaque es obligatoria")
             exists = db.query(User).filter(User.username == username).first()
             if exists:
                 raise HTTPException(status_code=400, detail="El usuario ya existe")
@@ -261,6 +259,7 @@ class AdminController:
         is_active: Optional[bool] = None,
         full_name: Optional[str] = None,
         packaging_area_id: Optional[int] = None,
+        clear_packaging_area: bool = False,
     ):
         with SessionLocal() as db:
             u = (
@@ -294,6 +293,8 @@ class AdminController:
                 u.packaging_area_id = AdminController._resolve_packaging_area_id(
                     db, packaging_area_id
                 )
+            elif clear_packaging_area:
+                u.packaging_area_id = None
             db.commit()
             db.refresh(u)
             u = (
