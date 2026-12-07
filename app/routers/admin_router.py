@@ -1,7 +1,7 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.controllers.admin_controller import AdminController
 from app.lib.security.deps import require_permission
@@ -91,6 +91,21 @@ async def admin_set_role_permissions(role_id: int, body: SetRolePermissionsBody)
 
 
 # ——— Usuarios ———
+def _optional_area_id(v):
+    """El área de empaque es opcional: vacío / 0 / null se interpretan como 'sin área'."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        v = v.strip()
+        if v == "" or v.lower() in ("null", "none"):
+            return None
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        raise ValueError("packaging_area_id debe ser un entero o vacío")
+    return v if v > 0 else None
+
+
 class CreateUserBody(BaseModel):
     username: str
     password: str
@@ -98,6 +113,8 @@ class CreateUserBody(BaseModel):
     is_active: bool = True
     full_name: Optional[str] = None
     packaging_area_id: Optional[int] = None
+
+    _normalize_area = field_validator("packaging_area_id", mode="before")(_optional_area_id)
 
 
 class UpdateUserBody(BaseModel):
@@ -107,6 +124,8 @@ class UpdateUserBody(BaseModel):
     is_active: Optional[bool] = None
     full_name: Optional[str] = None
     packaging_area_id: Optional[int] = None
+
+    _normalize_area = field_validator("packaging_area_id", mode="before")(_optional_area_id)
 
 
 @router.get("/users", tags=["admin"])

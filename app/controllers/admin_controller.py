@@ -290,9 +290,11 @@ class AdminController:
             if full_name is not None:
                 u.full_name = full_name.strip() or None
             if packaging_area_id is not None:
-                u.packaging_area_id = AdminController._resolve_packaging_area_id(
-                    db, packaging_area_id
-                )
+                # Si no cambia el área (aunque esté inactiva), se conserva sin revalidar
+                if packaging_area_id != u.packaging_area_id:
+                    u.packaging_area_id = AdminController._resolve_packaging_area_id(
+                        db, packaging_area_id
+                    )
             elif clear_packaging_area:
                 u.packaging_area_id = None
             db.commit()
