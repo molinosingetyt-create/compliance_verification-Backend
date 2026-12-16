@@ -21,6 +21,9 @@ class RbacController:
         - ingeniero: ver + crear + editar muestreo
         - auxiliar: ver + crear muestreo (sin editar)
         - consulta: verificación limitada (sin cumplimiento ni T1/T2, solo lectura)
+
+        Los permisos de empaque (packaging:manage-*) se dan por defecto solo al
+        administrador; el resto se asigna desde Configuración → Perfiles.
         """
         definitions = [
             ("sampling:view", "Ver muestreos, listados y detalles"),
@@ -34,12 +37,17 @@ class RbacController:
             ("sampling:review", "Marcar muestreos como revisados"),
             ("sampling:delete", "Eliminar muestreos"),
             ("users:manage", "Administrar usuarios, perfiles y permisos"),
-            ("catalog:manage", "Administrar productos, marcas y gramajes"),
+            ("catalog:manage", "Administrar productos, marcas, gramajes, áreas, unidades/hora y tamaños de lote"),
+            ("packaging:manage-suppliers", "Administrar proveedores de empaque (crear, editar, eliminar)"),
+            ("packaging:manage-bag-designs", "Administrar diseños de bolsa (crear, editar, eliminar)"),
+            ("packaging:manage-types", "Administrar tipos de empaque (crear, editar, eliminar)"),
         ]
+        created_codes: set[str] = set()
         for code, desc in definitions:
             p = db.query(Permission).filter(Permission.code == code).first()
             if not p:
                 db.add(Permission(code=code, description=desc))
+                created_codes.add(code)
         db.commit()
 
         profiles = {
@@ -54,6 +62,9 @@ class RbacController:
                 "sampling:delete",
                 "users:manage",
                 "catalog:manage",
+                "packaging:manage-suppliers",
+                "packaging:manage-bag-designs",
+                "packaging:manage-types",
             ],
             "ingeniero": [
                 "sampling:view",
@@ -70,32 +81,50 @@ class RbacController:
             "consulta": ["sampling:view-limited", "sampling:view-own"],
         }
 
+        # Las asignaciones por defecto solo se aplican:
+        #   - a un perfil recién creado (recibe toda su lista), o
+        #   - con permisos recién creados en esta ejecución (se dan a los perfiles que los
+        #     tienen en su lista por defecto).
+        # Nunca se quitan permisos: lo que se asigne o retire desde la pantalla de
+        # Perfiles se conserva entre reinicios.
         for role_name, codes in profiles.items():
             role = db.query(Role).filter(Role.name == role_name).first()
-            if not role:
+            is_new_role = role is None
+            if is_new_role:
                 role = Role(name=role_name)
                 db.add(role)
                 db.commit()
                 db.refresh(role)
 
-            perm_objs = (
-                db.query(Permission).filter(Permission.code.in_(codes)).all()
-            )
-            wanted_ids = {p.id for p in perm_objs}
-
-            existing = (
-                db.query(RolePermission)
-                .filter(RolePermission.role_id == role.id)
-                .all()
-            )
-
-            existing_ids = {rp.permission_id for rp in existing}
-
-            for pid in wanted_ids - existing_ids:
+            default_codes = set(codes) if is_new_role else set(codes) & created_codes
+            if not default_codes:
+                continue
+            perm_ids = {
+                p.id
+                for p in db.query(Permission).filter(Permission.code.in_(default_codes)).all()
+            }
+            existing_ids = {
+                rp.permission_id
+                for rp in db.query(RolePermission).filter(RolePermission.role_id == role.id).all()
+            }
+            for pid in perm_ids - existing_ids:
                 db.add(RolePermission(role_id=role.id, permission_id=pid))
-            for rp in list(existing):
-                if rp.permission_id not in wanted_ids:
-                    db.delete(rp)
+
+        # Salvaguarda: el perfil administrador siempre conserva users:manage para que
+        # nadie quede sin acceso a la administración de perfiles y permisos.
+        admin_role = db.query(Role).filter(Role.name == "administrador").first()
+        users_perm = db.query(Permission).filter(Permission.code == "users:manage").first()
+        if admin_role and users_perm:
+            has_it = (
+                db.query(RolePermission)
+                .filter(
+                    RolePermission.role_id == admin_role.id,
+                    RolePermission.permission_id == users_perm.id,
+                )
+                .first()
+            )
+            if not has_it:
+                db.add(RolePermission(role_id=admin_role.id, permission_id=users_perm.id))
 
         db.commit()
         logger.info("RBAC: permisos y perfiles (administrador/ingeniero/auxiliar/consulta) verificados.")
